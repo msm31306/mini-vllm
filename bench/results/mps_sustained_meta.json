@@ -1,0 +1,18 @@
+{
+  "machine": "arm64",
+  "system": "macOS-27.0-arm64-arm-64bit",
+  "args": {
+    "levels": [
+      32
+    ],
+    "min_requests": 192,
+    "min_tokens": 16,
+    "max_tokens": 192,
+    "max_batch": 32,
+    "kv_gb": 0.5,
+    "cooldown": 5.0,
+    "max_serial_concurrency": 0,
+    "out": "mps_sustained"
+  },
+  "minutes": 1.9
+}
