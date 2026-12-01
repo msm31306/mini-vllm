@@ -6,3 +6,4 @@ venv/
 .cache/
 .DS_Store
 bench/results/server_*.log
+linkedin/
