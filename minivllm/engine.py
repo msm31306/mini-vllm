@@ -1,0 +1,262 @@
+"""The engine: runs scheduler steps on the model and hands tokens to callers.
+
+LLMEngine.step() is synchronous and does one iteration:
+    scheduler.schedule() -> prefill new sequences -> decode running ones -> sample -> finish
+
+AsyncLLMEngine runs that loop on a background thread and gives each request
+an async iterator of tokens, so a web server can stream them while the GPU
+keeps working on everyone else.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import queue
+import threading
+import time
+from collections import Counter
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import torch
+
+from minivllm.kv_cache import PagedKVCache
+from minivllm.model import LlamaModel, load_model
+from minivllm.sampling import sample
+from minivllm.scheduler import SCHEDULERS, Scheduler
+from minivllm.sequence import SamplingParams, Sequence
+
+
+@dataclass
+class EngineConfig:
+    model: str = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+    scheduler: str = "continuous"  # continuous | static | none
+    max_batch_size: int = 32
+    block_size: int = 16
+    kv_cache_gb: float = 1.0
+    max_prefill_tokens: int = 4096
+    device: str = "auto"
+    dtype: str = "float16"
+
+    def resolved_device(self) -> str:
+        if self.device != "auto":
+            return self.device
+        if torch.cuda.is_available():
+            return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+
+
+@dataclass
+class TokenEvent:
+    seq: Sequence
+    token: int
+    finished: bool
+
+
+@dataclass
+class Stats:
+    steps: int = 0
+    prefill_tokens: int = 0
+    generated_tokens: int = 0
+    decode_batch_sizes: Counter = field(default_factory=Counter)
+    busy_seconds: float = 0.0
+
+
+class LLMEngine:
+    def __init__(self, model: LlamaModel, cache: PagedKVCache, scheduler: Scheduler, eos_token_id: int | None):
+        self.model = model
+        self.cache = cache
+        self.scheduler = scheduler
+        self.eos_token_id = eos_token_id
+        self.max_model_len = model.cfg.max_position_embeddings
+        self.stats = Stats()
+
+    @classmethod
+    def build(cls, model: LlamaModel, cfg: EngineConfig, device: str, eos_token_id: int | None) -> LLMEngine:
+        dtype = getattr(torch, cfg.dtype)
+        per_block = PagedKVCache.bytes_per_token(model.cfg, dtype) * cfg.block_size
+        num_blocks = max(2, int(cfg.kv_cache_gb * 1024**3 // per_block))
+        cache = PagedKVCache.for_model(model.cfg, num_blocks, cfg.block_size, device, dtype)
+        scheduler = SCHEDULERS[cfg.scheduler](cache, cfg.max_batch_size, cfg.max_prefill_tokens)
+        return cls(model, cache, scheduler, eos_token_id)
+
+    def add(self, seq: Sequence) -> None:
+        if not seq.prompt_ids:
+            raise ValueError("empty prompt")
+        room = self.max_model_len - len(seq.prompt_ids)
+        if room < 1:
+            raise ValueError(f"prompt is longer than the model's {self.max_model_len} token limit")
+        seq.params.max_tokens = max(1, min(seq.params.max_tokens, room))
+        if self.cache.blocks_needed(len(seq.prompt_ids) + seq.params.max_tokens) > self.cache.allocator.num_blocks - 1:
+            raise ValueError("request does not fit in the KV cache")
+        self.scheduler.add(seq)
+
+    def step(self) -> list[TokenEvent]:
+        sched = self.scheduler
+        for seq in [s for s in (*sched.running, *sched.waiting) if s.aborted]:
+            sched.finish(seq, "abort")
+
+        plan = sched.schedule()
+        if not plan:
+            return []
+        t0 = time.perf_counter()
+        events: list[TokenEvent] = []
+        if plan.prefill:
+            events += self._run(plan.prefill, is_prefill=True)
+        if plan.decode:
+            events += self._run(plan.decode, is_prefill=False)
+        self.stats.steps += 1
+        self.stats.busy_seconds += time.perf_counter() - t0
+        if plan.decode:
+            self.stats.decode_batch_sizes[len(plan.decode)] += 1
+        return events
+
+    def _run(self, seqs: list[Sequence], is_prefill: bool) -> list[TokenEvent]:
+        new_tokens = [s.tokens_to_compute() for s in seqs]
+        layout = self.cache.build_layout(new_tokens, [s.num_cached for s in seqs], [s.block_table for s in seqs])
+        logits = self.model(self.cache, layout)
+        next_ids = sample(logits, [s.params.temperature for s in seqs], [s.params.top_p for s in seqs])
+        now = time.perf_counter()
+
+        events = []
+        for seq, toks, tok in zip(seqs, new_tokens, next_ids):
+            if is_prefill:
+                self.stats.prefill_tokens += len(toks)
+            seq.num_cached += len(toks)
+            seq.output_ids.append(tok)
+            seq.first_token_time = seq.first_token_time or now
+            self.stats.generated_tokens += 1
+            reason = self._finish_reason(seq, tok)
+            if reason:
+                self.scheduler.finish(seq, reason)
+            events.append(TokenEvent(seq, tok, reason is not None))
+        return events
+
+    def _finish_reason(self, seq: Sequence, tok: int) -> str | None:
+        if tok == self.eos_token_id and not seq.params.ignore_eos:
+            return "stop"
+        if len(seq.output_ids) >= seq.params.max_tokens or len(seq) >= self.max_model_len:
+            return "length"
+        return None
+
+    def snapshot(self) -> dict:
+        s, sched, alloc = self.stats, self.scheduler, self.cache.allocator
+        total = sum(s.decode_batch_sizes.values())
+        mean_batch = sum(b * n for b, n in s.decode_batch_sizes.items()) / total if total else 0.0
+        return {
+            "scheduler": sched.name,
+            "max_batch_size": sched.max_batch_size,
+            "running": len(sched.running),
+            "waiting": len(sched.waiting),
+            "steps": s.steps,
+            "prefill_tokens": s.prefill_tokens,
+            "generated_tokens": s.generated_tokens,
+            "mean_decode_batch": round(mean_batch, 2),
+            "decode_batch_sizes": dict(sorted(s.decode_batch_sizes.items())),
+            "preemptions": sched.num_preemptions,
+            "kv_blocks_used": alloc.num_used,
+            "kv_blocks_total": alloc.num_blocks - 1,
+            "busy_seconds": round(s.busy_seconds, 2),
+        }
+
+    def reset_stats(self) -> None:
+        self.stats = Stats()
+        self.scheduler.num_preemptions = 0
+
+
+class AsyncLLMEngine:
+    """Runs LLMEngine on a background thread; callers await tokens per request."""
+
+    def __init__(self, engine: LLMEngine):
+        self.engine = engine
+        self._inbox: queue.Queue[Sequence] = queue.Queue()
+        self._streams: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
+        self._wake = threading.Event()
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, name="engine", daemon=True)
+        self.error: BaseException | None = None
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def shutdown(self) -> None:
+        self._stop = True
+        self._wake.set()
+        self._thread.join(timeout=10)
+
+    async def generate(self, prompt_ids: list[int], params: SamplingParams) -> AsyncIterator[TokenEvent]:
+        if self.error:
+            raise RuntimeError("engine crashed") from self.error
+        seq = Sequence(prompt_ids=list(prompt_ids), params=params)
+        out: asyncio.Queue = asyncio.Queue()
+        self._streams[seq.id] = (asyncio.get_running_loop(), out)
+        self._inbox.put(seq)
+        self._wake.set()
+        try:
+            while True:
+                item = await out.get()
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+                if item.finished:
+                    return
+        finally:
+            # Client went away (or we finished): make sure the engine stops working on it.
+            seq.aborted = True
+            self._streams.pop(seq.id, None)
+            self._wake.set()
+
+    def _loop(self) -> None:
+        engine = self.engine
+        try:
+            while not self._stop:
+                while not self._inbox.empty():
+                    seq = self._inbox.get_nowait()
+                    try:
+                        engine.add(seq)
+                    except ValueError as e:
+                        self._send(seq, e)
+                if not engine.scheduler.has_work():
+                    self._wake.wait(timeout=0.5)
+                    self._wake.clear()
+                    continue
+                events = engine.step()
+                if not events:  # e.g. static batching waiting for its batch to fill
+                    self._wake.wait(timeout=0.002)
+                    self._wake.clear()
+                for ev in events:
+                    self._send(ev.seq, ev)
+        except BaseException as e:  # surface crashes to every waiting caller
+            self.error = e
+            for loop, q in list(self._streams.values()):
+                loop.call_soon_threadsafe(q.put_nowait, RuntimeError(f"engine crashed: {e!r}"))
+            raise
+
+    def _send(self, seq: Sequence, item) -> None:
+        target = self._streams.get(seq.id)
+        if target:
+            loop, q = target
+            loop.call_soon_threadsafe(q.put_nowait, item)
+
+
+def resolve_model_path(name: str) -> Path:
+    """A local folder, or a Hugging Face repo id (downloaded once into HF_HOME)."""
+    if Path(name).is_dir():
+        return Path(name)
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(name, allow_patterns=["*.json", "*.safetensors", "tokenizer.model"]))
+
+
+def load_engine(cfg: EngineConfig):
+    """Returns (LLMEngine, tokenizer)."""
+    from transformers import AutoTokenizer
+
+    path = resolve_model_path(cfg.model)
+    device = cfg.resolved_device()
+    model = load_model(path, device, getattr(torch, cfg.dtype))
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    return LLMEngine.build(model, cfg, device, tokenizer.eos_token_id), tokenizer
