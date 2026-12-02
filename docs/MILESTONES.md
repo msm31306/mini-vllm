@@ -67,3 +67,53 @@ Why batching helps at all: one decode step reads all 2.2 GB of weights from memo
 ## 6. Profiling
 
 At batch 32 a decode step took 74 ms while the matrix multiplications alone took about 37 ms. Timing each piece of a layer showed the culprit: reading K/V from the paged pool with fancy indexing (`k[token_slots]`) cost 22 ms per step on Apple's GPU. Rewriting it as `index_select` on a flat index made it 4 ms. Batch-32 decode went from 435 to 592 tokens/s, and all benchmarks were re-run with the faster code.
+
+---
+
+# v2: ideas from LinkedIn comments
+
+After I posted v1, two people suggested next steps: chunked prefill, and a vLLM-style paged KV cache. The cache was already paged (milestone 2), so I measured what paging buys against the naive approach and built prefix caching on top of it.
+
+## 7. Chunked prefill
+
+**Files:** [minivllm/scheduler.py](../minivllm/scheduler.py), [minivllm/engine.py](../minivllm/engine.py), [tests/test_chunked_prefill.py](../tests/test_chunked_prefill.py), [bench/run_chunked.py](../bench/run_chunked.py)
+
+**Plain version.** Before, when someone pasted a long document, the server read the whole document in one step. Everyone else who was in the middle of getting an answer froze until it finished. Now the server reads at most 256 prompt tokens per step, so the long document is read in pieces, and in every step everyone else still gets their next word.
+
+How it works:
+
+- `CHUNK_SIZE` is a budget of prompt tokens per step (0 means off). A sequence remembers how much of its prompt is already in the cache (`num_cached`), so the next step just continues from there.
+- A sequence whose chunk does not reach the end of its prompt produces no token that step. Only the last chunk samples the first reply token.
+- The cache blocks for the whole prompt are taken when the request is admitted, so a half-read prompt can never run out of room.
+- Prompts are packed into rows of at most 128 tokens. Before, one 1,200-token prompt in a batch padded every short prompt next to it to 1,200 tokens. A row can continue the row above it because each layer writes every row's keys and values to the cache before any row reads.
+
+**Proof it is right:** the tests check that chunk sizes 1, 3, 16, 64 and 1000 produce exactly the same tokens as running each request alone, that a running sequence gets a token in every step while a long prompt is being read, and that preemption in the middle still gives correct output.
+
+**What the benchmark showed** (32 users, every 4th one pastes a ~1,200-token document): the worst freeze between two words went from 4.4 s to 0.6 s on the Mac. It is a trade-off, not a free win. The typical gap (p95) got longer and throughput dropped a little, because more steps now carry some prompt work. Chunk size is the dial between the two. vLLM also fuses the chunk and the decode tokens into one forward pass, which hides most of that cost; here they are still two passes.
+
+## 8. Paged vs naive KV memory, and prefix caching
+
+**Files:** [minivllm/kv_cache.py](../minivllm/kv_cache.py), [minivllm/scheduler.py](../minivllm/scheduler.py), [tests/test_prefix_cache.py](../tests/test_prefix_cache.py), [bench/run_memory.py](../bench/run_memory.py)
+
+**Plain version, part 1.** Imagine a restaurant that books a table for 12 for every guest because nobody knows how many friends they will bring. Most of the chairs stay empty and the restaurant turns people away. That is reserving the maximum length for each request. Paging is seating people as they arrive and adding chairs only when someone actually shows up.
+
+To measure it, `KV_POLICY` switches between three ways of using the same memory:
+
+- `max_len`: reserve the model's full 2,048 tokens per request (the naive way).
+- `reserve`: reserve the prompt plus the `max_tokens` the request asked for.
+- `paged`: 16-token blocks handed out as the reply grows (what this project always did).
+
+With 0.25 GB of cache and 32 users on the Mac, at most 5 conversations fit at once with `max_len`, 14 with `reserve` and all 32 with `paged`. Only 20% of the reserved memory held real tokens with `max_len`, 51% with `reserve` and 98% with `paged`.
+
+**Plain version, part 2: prefix caching.** Most chat apps send the same long instructions (a "system prompt") before every user question. Without prefix caching the server reads and stores those instructions again for every request. With it, the server notices that the start of a new prompt is identical to one it already has in memory and reuses those blocks.
+
+How it works:
+
+- Each full block gets a fingerprint: a hash of its 16 tokens and of everything before it. Two blocks with the same fingerprint hold exactly the same keys and values.
+- Blocks have a reference count. A block used by 5 conversations is stored once and freed only when the last one finishes.
+- A block nobody uses keeps its contents and stays findable. When memory runs out, the least recently used one is recycled (LRU).
+- Only full blocks are shared and a sequence only writes into its own last block, so a shared block is never written again. At least one token of every prompt is always computed, because the model needs the last token's output to start the reply.
+
+**Proof it is right:** with prefix caching on, every test produces exactly the same tokens as with it off, including with chunked prefill, with preemption and with a cache so small that old blocks get recycled.
+
+**What the benchmark showed** (same 32 users, every request starts with the same ~290-token system prompt): 94% of prompt tokens came from the cache, the median wait for the first word went from 4.4 s to 0.8 s and throughput went from 157 to 241 tokens/s on the Mac. Memory use goes over 100% because one stored copy of the system prompt serves many conversations.

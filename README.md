@@ -8,19 +8,33 @@ An LLM inference server built from scratch in PyTorch: a Llama model, a paged KV
 
 ![Throughput vs concurrent clients](bench/results/throughput.png)
 
+## New in v2: chunked prefill, paged vs naive memory, prefix caching
+
+Suggested by readers of my first post. Details and the plain-language version in [docs/MILESTONES.md](docs/MILESTONES.md#v2-ideas-from-linkedin-comments).
+
+- **Chunked prefill** (`CHUNK_SIZE=256`): a long pasted document is read 256 tokens per step, so everyone else keeps getting words. Worst pause between two words: **4.4 s to 0.6 s**.
+- **Paged vs naive KV memory** (`KV_POLICY`): with the same 0.25 GB, reserving 2,048 tokens per request fits **5** conversations at once and uses 20% of that memory; paged fits **all 32** and uses 98%.
+- **Prefix caching** (`PREFIX_CACHING=1`): a system prompt shared by every request is stored once. 94% of prompt tokens came from the cache, median time to first token **4.4 s to 0.8 s**, throughput **157 to 241 tokens/s**.
+
+![Chunked prefill removes the long freezes](bench/results/chunked_stalls_mps.png)
+
+![KV memory: conversations that fit and memory used](bench/results/memory_mps.png)
+
+Numbers above: Apple M3, 32 concurrent users, 48 requests per setting ([chunked CSV](bench/results/chunked_mps.csv), [memory CSV](bench/results/memory_mps.csv)). Chunking is a trade-off, not a free win: on the Mac the typical gap (p95) went from 188 to 388 ms and throughput fell 7%, because more steps carry prompt work and the prompt chunk and the decode tokens still run as two forward passes. See the [chunk size trade-off chart](bench/results/chunked_tradeoff_mps.png).
+
 ## What is inside
 
 | Piece | File | What it does |
 |---|---|---|
 | Model | [minivllm/model.py](minivllm/model.py) | Llama forward pass by hand: RMSNorm, rotary embeddings, grouped-query attention, SwiGLU MLP. Matches Hugging Face's output to 1e-4 (tested). |
-| Paged KV cache | [minivllm/kv_cache.py](minivllm/kv_cache.py) | One pool of 16-token blocks. Each sequence has a block table; blocks are handed out on demand and returned the moment a request ends (the PagedAttention idea). |
-| Schedulers | [minivllm/scheduler.py](minivllm/scheduler.py) | No batching, static batching and continuous batching, plus preemption when the cache is full. |
+| Paged KV cache | [minivllm/kv_cache.py](minivllm/kv_cache.py) | One pool of 16-token blocks. Each sequence has a block table; blocks are handed out on demand and returned the moment a request ends (the PagedAttention idea). Reference-counted blocks with prefix hashes for prefix caching. |
+| Schedulers | [minivllm/scheduler.py](minivllm/scheduler.py) | No batching, static batching and continuous batching, plus preemption when the cache is full, chunked prefill and naive memory policies for comparison. |
 | Engine | [minivllm/engine.py](minivllm/engine.py) | Runs scheduler steps on a background thread and streams each token to its request's `asyncio.Queue`. |
 | Server | [server/app.py](server/app.py) | FastAPI: `/v1/completions` and `/v1/chat/completions` with Server-Sent Events streaming, `/stats`, client-disconnect handling. |
 | Chat demo | [web/index.html](web/index.html) | One HTML file, no build step. Live engine stats and a button that fires 16 requests at once. |
 | Benchmark | [bench/](bench/) | Streaming load generator, benchmark runner, micro-benchmarks and charts. |
 
-New to these ideas? Start with [docs/EXPLAINED.md](docs/EXPLAINED.md) (plain language, plus 15 interview questions with answers) and [docs/MILESTONES.md](docs/MILESTONES.md) (how it was built, one idea at a time).
+New to these ideas? Start with [docs/EXPLAINED.md](docs/EXPLAINED.md) (plain language, plus 19 interview questions with answers) and [docs/MILESTONES.md](docs/MILESTONES.md) (how it was built, one idea at a time).
 
 ## Results
 
@@ -99,15 +113,15 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 curl localhost:8000/stats
 ```
 
-Settings (environment variables): `SCHEDULER` (`continuous`, `static` or `none`), `MAX_BATCH_SIZE` (32), `KV_CACHE_GB` (1.0), `MODEL` (any Llama-architecture repo on the Hugging Face Hub or a local folder), `DEVICE` (`auto`, `mps`, `cuda`, `cpu`), `DTYPE` (`float16`).
+Settings (environment variables): `SCHEDULER` (`continuous`, `static` or `none`), `MAX_BATCH_SIZE` (32), `KV_CACHE_GB` (1.0), `CHUNK_SIZE` (0 = off, try 256), `PREFIX_CACHING` (0 or 1), `KV_POLICY` (`paged`, or the baselines `reserve` and `max_len`), `MODEL` (any Llama-architecture repo on the Hugging Face Hub or a local folder), `DEVICE` (`auto`, `mps`, `cuda`, `cpu`), `DTYPE` (`float16`).
 
-Tests (18, about 2 seconds, no download needed):
+Tests (44, about 3 seconds, no download needed):
 
 ```bash
 python -m pytest -q
 ```
 
-They check that the model matches Hugging Face for prefill, step-by-step decode, padded batches and scattered cache blocks; that all three schedulers produce exactly the same tokens as running each request alone; that continuous batching lets a request join a running batch and static does not; that preemption on a full cache still gives correct output; and that finished and aborted requests free all their memory.
+They check that the model matches Hugging Face for prefill, step-by-step decode, padded batches and scattered cache blocks; that all three schedulers produce exactly the same tokens as running each request alone; that continuous batching lets a request join a running batch and static does not; that preemption on a full cache still gives correct output; that finished and aborted requests free all their memory; and that chunked prefill (any chunk size) and prefix caching (shared, recycled and preempted blocks) never change a single output token.
 
 Benchmarks (about 12 minutes; the laptop rests between runs):
 
@@ -115,7 +129,13 @@ Benchmarks (about 12 minutes; the laptop rests between runs):
 ./bench.sh
 ```
 
-On a free Colab T4 GPU: open [bench/colab_t4.ipynb](bench/colab_t4.ipynb) and run all.
+On a free Colab T4 GPU: open [bench/colab_t4.ipynb](bench/colab_t4.ipynb) and run all. The v2 benchmarks: [bench/colab_t4_v2.ipynb](bench/colab_t4_v2.ipynb), or locally:
+
+```bash
+python -m bench.run_chunked --chunks 0 128 256 512
+python -m bench.run_memory
+python -m bench.plot_v2 --tag mps --device "Apple M3"
+```
 
 ## Layout
 
@@ -132,9 +152,11 @@ web/index.html   chat demo
 bench/
   loadgen.py     closed-loop streaming load generator
   run_bench.py   one server per scheduler, interleaved runs, CSV
+  run_chunked.py v2: mixed long/short prompts, chunked prefill on vs off
+  run_memory.py  v2: KV memory policies and prefix caching, same memory budget
   microbench.py  KV cache on/off, step time vs batch size
-  plot.py        CSV -> charts
-  colab_t4.ipynb the same on an NVIDIA T4
+  plot.py        CSV -> charts (plot_v2.py for v2)
+  colab_t4.ipynb the same on an NVIDIA T4 (colab_t4_v2.ipynb for v2)
 tests/           pytest suite
 docs/            EXPLAINED.md, MILESTONES.md, demo GIF
 ```
@@ -142,7 +164,7 @@ docs/            EXPLAINED.md, MILESTONES.md, demo GIF
 ## Limits and what I would do next
 
 - **No custom kernels.** Attention reads the paged cache with a PyTorch gather, which copies it every step. vLLM uses a fused paged-attention kernel that reads blocks in place. That, plus CUDA graphs to cut per-step Python overhead, is the next big speed-up.
-- **Prefill is not chunked.** A long new prompt stalls everyone's decode for one step. vLLM splits long prefills into chunks mixed into decode steps.
-- **No prefix caching.** Requests sharing a system prompt each recompute and store it. Block tables make sharing those blocks possible; it is not implemented.
+- **Chunked prefill runs as a separate pass.** Each step runs the prompt chunk and the decode tokens as two forward passes, so the weights are read twice. vLLM puts both in one pass, which hides most of chunking's cost.
+- **Prefix caching uses Python's `hash`.** Fine for a demo; a collision would reuse the wrong blocks, so production systems use a strong hash.
 - **One laptop.** Fanless, so heat can slow later runs (modes are interleaved and rotated to spread that out); load generator on the same machine; closed-loop load. Small request counts at low concurrency make the p95 columns noisy.
 - **Small model.** TinyLlama's answers are often wrong. The point is the serving system, which runs any Llama-architecture checkpoint unchanged.
