@@ -1,0 +1,19 @@
+{
+  "machine": "arm64",
+  "system": "macOS-27.0-arm64-arm-64bit",
+  "args": {
+    "chunks": [
+      0,
+      256
+    ],
+    "concurrency": 32,
+    "requests": 48,
+    "rounds": 1,
+    "max_batch": 32,
+    "kv_gb": 1.5,
+    "long_words": 300,
+    "cooldown": 5.0,
+    "out": "chunked_mps_quick"
+  },
+  "minutes": 1.7
+}

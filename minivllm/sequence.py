@@ -31,6 +31,7 @@ class Sequence:
     id: int = field(default_factory=lambda: next(_ids))
     output_ids: list[int] = field(default_factory=list)
     block_table: list[int] = field(default_factory=list)
+    block_hashes: list[int] = field(default_factory=list)  # prefix hash of each full, computed block
     status: Status = Status.WAITING
     finish_reason: str | None = None  # "stop", "length" or "abort"
     num_cached: int = 0  # tokens whose K/V are already in the cache

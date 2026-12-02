@@ -42,6 +42,7 @@ TOPICS = [
 class Job:
     prompt: str
     max_tokens: int
+    system: str | None = None  # set: send as a chat request that stops at the model's natural end (EOS)
 
 
 @dataclass
@@ -102,11 +103,56 @@ def make_mixed_workload(
     return jobs
 
 
+SYSTEM_PROMPT = (
+    "You are the support assistant of Northwind Outdoor, a shop that sells tents, sleeping bags, backpacks and "
+    "hiking boots online and in three stores. Answer in a friendly, clear way and keep answers short. Rules: "
+    "1. Orders ship within two working days; express shipping arrives the next day if ordered before 2 pm. "
+    "2. Returns are free within 30 days if the item is unused and in its original box. "
+    "3. Tents and sleeping bags have a two-year warranty; boots have one year. "
+    "4. Never share another customer's data and never ask for a full card number. "
+    "5. If you do not know an answer, say so and offer to connect the customer with a human. "
+    "6. Store hours are 9 am to 7 pm Monday to Saturday, closed on Sunday. "
+    "7. Members of the Trail Club get 10 percent off and free express shipping. "
+    "8. Gift cards never expire and can be used online and in stores. "
+    "9. Prices include tax. 10. We repair zips and seams on tents for a small fee, usually within a week."
+)
+
+QUESTIONS = [
+    "Can I return boots I wore once?",
+    "How long does shipping take?",
+    "What does the tent warranty cover?",
+    "Are you open on Sunday?",
+    "How do I join the Trail Club?",
+    "My sleeping bag zip broke, what can I do?",
+    "Do gift cards expire?",
+    "Which backpack is best for a three day hike?",
+    "Can you tell me the address of the customer who bought before me?",
+    "Is tax included in the price?",
+    "How do I choose the right size of hiking boots?",
+    "What should I pack for a winter camping trip?",
+]
+
+
+def make_chat_workload(n: int, max_tokens: int = 512, seed: int = 0) -> list[Job]:
+    """Customer-support chat: every request shares the same long system prompt
+    (about 300 tokens) and asks a short question. Replies end when the model
+    decides (EOS), so nobody knows their length in advance, like real traffic."""
+    rng = random.Random(seed)
+    return [Job(rng.choice(QUESTIONS), max_tokens, system=SYSTEM_PROMPT) for _ in range(n)]
+
+
 async def send(client: httpx.AsyncClient, url: str, job: Job) -> Result:
-    body = {"prompt": job.prompt, "max_tokens": job.max_tokens, "temperature": 0.0, "ignore_eos": True, "stream": True}
+    if job.system is None:
+        path = "/v1/completions"
+        body = {"prompt": job.prompt, "max_tokens": job.max_tokens, "temperature": 0.0, "ignore_eos": True}
+    else:
+        path = "/v1/chat/completions"
+        messages = [{"role": "system", "content": job.system}, {"role": "user", "content": job.prompt}]
+        body = {"messages": messages, "max_tokens": job.max_tokens, "temperature": 0.0}
+    body["stream"] = True
     t0 = time.perf_counter()
     ttft, tokens, gaps, last = None, 0, [], None
-    async with client.stream("POST", f"{url}/v1/completions", json=body) as r:
+    async with client.stream("POST", f"{url}{path}", json=body) as r:
         r.raise_for_status()
         async for line in r.aiter_lines():
             if not line.startswith("data: ") or line == "data: [DONE]":

@@ -18,6 +18,13 @@ set): a step does at most chunk_size prompt tokens of prefill work. A long
 prompt is split across several steps, and the running sequences keep
 decoding in every one of them instead of freezing until the whole prompt is
 processed (the idea from Sarathi-Serve and vLLM's chunked prefill).
+
+KV memory policy (kv_policy), to measure what paging buys:
+- "paged": blocks on demand as the sequence grows (the default, vLLM style).
+- "reserve": reserve prompt + max_tokens up front, like systems that know
+  the request's limit but not when it will stop (Orca-style).
+- "max_len": reserve the model's full context (2048 tokens) per request,
+  like a static per-slot cache. The naive baseline.
 """
 
 from __future__ import annotations
@@ -40,16 +47,30 @@ class Step:
         return bool(self.prefill or self.decode)
 
 
+KV_POLICIES = ("paged", "reserve", "max_len")
+
+
 class Scheduler:
     name = "base"
 
     def __init__(
-        self, cache: PagedKVCache, max_batch_size: int = 32, max_prefill_tokens: int = 4096, chunk_size: int = 0
+        self,
+        cache: PagedKVCache,
+        max_batch_size: int = 32,
+        max_prefill_tokens: int = 4096,
+        chunk_size: int = 0,
+        kv_policy: str = "paged",
     ):
+        if kv_policy not in KV_POLICIES:
+            raise ValueError(f"kv_policy must be one of {KV_POLICIES}")
         self.cache = cache
         self.max_batch_size = max_batch_size
         self.max_prefill_tokens = max_prefill_tokens
         self.chunk_size = chunk_size  # 0 = whole prompts in one step
+        self.kv_policy = kv_policy
+        self.max_model_len = 2048  # set by the engine from the model config
+        self.prompt_tokens = 0  # prompt tokens admitted (recomputed ones after preemption count again)
+        self.prefix_hit_tokens = 0  # of those, how many came from the prefix cache
         self.waiting: deque[Sequence] = deque()
         self.running: list[Sequence] = []
         self.num_preemptions = 0
@@ -65,10 +86,18 @@ class Scheduler:
     def schedule(self) -> Step:
         raise NotImplementedError
 
+    def reserve_tokens(self, seq: Sequence) -> int:
+        """Cache room taken when the sequence is admitted."""
+        if self.kv_policy == "max_len":
+            return self.max_model_len
+        if self.kv_policy == "reserve":
+            return len(seq.prompt_ids) + seq.params.max_tokens
+        return len(seq) + 1  # paged: the prompt and the next token
+
     def finish(self, seq: Sequence, reason: str) -> None:
         seq.status = Status.FINISHED
         seq.finish_reason = reason
-        self.cache.release(seq.block_table)
+        self._free(seq)
         if seq in self.running:
             self.running.remove(seq)
         elif seq in self.waiting:
@@ -97,8 +126,12 @@ class Scheduler:
             self._preempt(victim)
         return ready
 
-    def _preempt(self, seq: Sequence) -> None:
+    def _free(self, seq: Sequence) -> None:
         self.cache.release(seq.block_table)
+        seq.block_hashes.clear()
+
+    def _preempt(self, seq: Sequence) -> None:
+        self._free(seq)
         seq.num_cached = 0
         seq.status = Status.WAITING
         self.running.remove(seq)
@@ -113,23 +146,33 @@ class Scheduler:
         of the budget and continues in the next steps.
         """
         admitted: list[tuple[Sequence, int]] = []
+        bs = self.cache.block_size
         while self.waiting and len(admitted) < limit and budget > 0:
             seq = self.waiting[0]
-            n = len(seq)
+            hits = self.cache.match_prefix(seq.all_ids)  # [] unless prefix caching is on
+            n = len(seq) - len(hits) * bs  # tokens that still need computing
             if self.chunk_size:
                 n = min(n, budget)
             elif admitted and n > budget:
                 break
-            # Blocks for the whole prompt (+1 token) are reserved up front, so a
-            # half-prefilled sequence never runs out of room mid-prompt.
-            if not self.cache.can_fit(self.cache.blocks_needed(len(seq) + 1) + keep_free):
+            # Blocks for the whole prompt (+1 token, or the policy's reservation)
+            # are taken up front, so a half-prefilled sequence never runs out of
+            # room mid-prompt. Reused cached blocks cost nothing new, except the
+            # ones currently counted as free.
+            reserve = max(self.reserve_tokens(seq), len(seq) + 1)
+            need = self.cache.blocks_needed(reserve) - len(hits) + self.cache.num_reclaimable(hits)
+            if not self.cache.can_fit(need + keep_free):
                 break
             self.waiting.popleft()
-            self.cache.ensure_capacity(seq.block_table, len(seq))
+            self.cache.take_prefix(seq.block_table, seq.block_hashes, hits)
+            seq.num_cached = len(hits) * bs
+            self.cache.ensure_capacity(seq.block_table, reserve if self.kv_policy != "paged" else len(seq))
             seq.status = Status.RUNNING
             self.running.append(seq)
             admitted.append((seq, n))
             budget -= n
+            self.prompt_tokens += len(seq)
+            self.prefix_hit_tokens += len(hits) * bs
         return admitted
 
     def _continue_prefills(self, ready: list[Sequence]) -> tuple[list[tuple[Sequence, int]], list[Sequence], int]:
@@ -181,11 +224,12 @@ class StaticScheduler(Scheduler):
         max_batch_size: int = 32,
         max_prefill_tokens: int = 4096,
         chunk_size: int = 0,
+        kv_policy: str = "paged",
         max_wait_s: float = 0.05,
     ):
         if chunk_size:
             raise ValueError("chunked prefill is only implemented for the continuous and none schedulers")
-        super().__init__(cache, max_batch_size, max_prefill_tokens)
+        super().__init__(cache, max_batch_size, max_prefill_tokens, kv_policy=kv_policy)
         self.max_wait_s = max_wait_s
         self._free_since = time.perf_counter()
 
@@ -212,9 +256,14 @@ class NoBatchingScheduler(ContinuousScheduler):
     name = "none"
 
     def __init__(
-        self, cache: PagedKVCache, max_batch_size: int = 1, max_prefill_tokens: int = 4096, chunk_size: int = 0
+        self,
+        cache: PagedKVCache,
+        max_batch_size: int = 1,
+        max_prefill_tokens: int = 4096,
+        chunk_size: int = 0,
+        kv_policy: str = "paged",
     ):
-        super().__init__(cache, max_batch_size=1, max_prefill_tokens=max_prefill_tokens, chunk_size=chunk_size)
+        super().__init__(cache, 1, max_prefill_tokens, chunk_size, kv_policy)
 
 
 SCHEDULERS = {s.name: s for s in (ContinuousScheduler, StaticScheduler, NoBatchingScheduler)}

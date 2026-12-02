@@ -14,10 +14,21 @@ block per sequence.
 Layout of the pool (per layer): [num_blocks * block_size, n_kv_heads, head_dim].
 A token's "slot" is block_id * block_size + offset_in_block.
 Block 0 is never handed out: padding tokens write into it and are masked out.
+
+Prefix caching (optional): a full block is identified by a hash of its 16
+tokens and of every token before it. When a new request starts with the same
+tokens as an earlier one (the same system prompt, the same pasted document,
+the conversation so far), it reuses those blocks instead of recomputing and
+storing them again. Blocks have a reference count. A block nobody uses any
+more keeps its contents and stays findable until its memory is needed, then
+the least recently used one is recycled. Only full blocks are shared and a
+sequence only ever writes into its own last block, so a shared block is never
+written again (no copy-on-write needed).
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
@@ -30,29 +41,69 @@ class OutOfBlocks(Exception):
 
 
 class BlockAllocator:
-    """Free list of block ids. Block 0 is reserved for padding."""
+    """Reference-counted blocks. Block 0 is reserved for padding.
+
+    A block is in one of three states: in use (refcount > 0), cached (refcount
+    0 but still holding a known prefix, may be reused or recycled) or free.
+    Cached blocks count as free: allocate() recycles the least recently
+    released one when the free list is empty.
+    """
 
     def __init__(self, num_blocks: int):
         if num_blocks < 2:
             raise ValueError("need at least 2 blocks")
         self.num_blocks = num_blocks
         self._free = list(range(num_blocks - 1, 0, -1))  # pop() hands out 1, 2, 3, ...
+        self.refs = [0] * num_blocks
+        self.hash_of: dict[int, int] = {}  # block -> prefix hash, for cached/shareable blocks
+        self.block_of: dict[int, int] = {}  # prefix hash -> block
+        self._cached: OrderedDict[int, None] = OrderedDict()  # refcount-0 blocks with a hash, LRU first
 
     @property
     def num_free(self) -> int:
-        return len(self._free)
+        return len(self._free) + len(self._cached)
 
     @property
     def num_used(self) -> int:
-        return self.num_blocks - 1 - len(self._free)
+        return self.num_blocks - 1 - self.num_free
+
+    @property
+    def num_cached(self) -> int:
+        return len(self._cached)
 
     def allocate(self) -> int:
-        if not self._free:
+        if self._free:
+            block = self._free.pop()
+        elif self._cached:
+            block, _ = self._cached.popitem(last=False)  # recycle the least recently used
+            del self.block_of[self.hash_of.pop(block)]
+        else:
             raise OutOfBlocks
-        return self._free.pop()
+        self.refs[block] = 1
+        return block
+
+    def share(self, block: int) -> None:
+        """One more sequence uses this (cached or in-use) block."""
+        if self.refs[block] == 0:
+            del self._cached[block]
+        self.refs[block] += 1
 
     def free(self, blocks: list[int]) -> None:
-        self._free.extend(reversed(blocks))
+        # Reversed, so a sequence's last blocks are recycled before its first
+        # ones: the start of a prompt is the part most likely to be shared.
+        for block in reversed(blocks):
+            self.refs[block] -= 1
+            if self.refs[block] > 0:
+                continue
+            if block in self.hash_of:
+                self._cached[block] = None
+            else:
+                self._free.append(block)
+
+    def register(self, block: int, h: int) -> None:
+        if h not in self.block_of and block not in self.hash_of:
+            self.block_of[h] = block
+            self.hash_of[block] = h
 
 
 @dataclass
@@ -80,8 +131,10 @@ class PagedKVCache:
         block_size: int,
         device: str | torch.device,
         dtype: torch.dtype,
+        prefix_caching: bool = False,
     ):
         self.block_size = block_size
+        self.prefix_caching = prefix_caching
         self.device = torch.device(device)
         self.allocator = BlockAllocator(num_blocks)
         shape = (num_layers, num_blocks * block_size, n_kv_heads, head_dim)
@@ -89,8 +142,17 @@ class PagedKVCache:
         self.v = torch.zeros(shape, device=device, dtype=dtype)
 
     @classmethod
-    def for_model(cls, cfg, num_blocks: int, block_size: int, device, dtype) -> PagedKVCache:
-        return cls(cfg.num_hidden_layers, cfg.num_key_value_heads, cfg.head_dim, num_blocks, block_size, device, dtype)
+    def for_model(cls, cfg, num_blocks: int, block_size: int, device, dtype, prefix_caching=False) -> PagedKVCache:
+        return cls(
+            cfg.num_hidden_layers,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            num_blocks,
+            block_size,
+            device,
+            dtype,
+            prefix_caching,
+        )
 
     @staticmethod
     def bytes_per_token(cfg, dtype: torch.dtype) -> int:
@@ -113,6 +175,50 @@ class PagedKVCache:
     def release(self, block_table: list[int]) -> None:
         self.allocator.free(block_table)
         block_table.clear()
+
+    # ---- prefix caching ----------------------------------------------------
+
+    def _hash(self, parent: int | None, tokens: list[int]) -> int:
+        return hash((parent, *tokens))
+
+    def match_prefix(self, token_ids: list[int]) -> list[int]:
+        """Cached blocks that hold the start of token_ids, in order.
+
+        At least one token is always left to compute: the model needs the last
+        token's output to sample the next one.
+        """
+        if not self.prefix_caching:
+            return []
+        bs, blocks, parent = self.block_size, [], None
+        for i in range((len(token_ids) - 1) // bs):
+            parent = self._hash(parent, token_ids[i * bs : (i + 1) * bs])
+            block = self.allocator.block_of.get(parent)
+            if block is None:
+                break
+            blocks.append(block)
+        return blocks
+
+    def num_reclaimable(self, blocks: list[int]) -> int:
+        """How many of these blocks currently count as free (cached, refcount 0)."""
+        return sum(1 for b in blocks if self.allocator.refs[b] == 0)
+
+    def take_prefix(self, block_table: list[int], block_hashes: list[int], blocks: list[int]) -> None:
+        assert not block_table
+        for b in blocks:
+            self.allocator.share(b)
+            block_table.append(b)
+            block_hashes.append(self.allocator.hash_of[b])
+
+    def register_full_blocks(self, block_table: list[int], block_hashes: list[int], token_ids, num_computed: int):
+        """Make the sequence's newly completed blocks findable by later requests."""
+        if not self.prefix_caching:
+            return
+        bs = self.block_size
+        for i in range(len(block_hashes), num_computed // bs):
+            parent = block_hashes[-1] if block_hashes else None
+            h = self._hash(parent, token_ids[i * bs : (i + 1) * bs])
+            block_hashes.append(h)
+            self.allocator.register(block_table[i], h)
 
     # ---- used inside the model's forward pass ------------------------------
 

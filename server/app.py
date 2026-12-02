@@ -34,6 +34,8 @@ def config_from_env() -> EngineConfig:
         max_batch_size=int(os.getenv("MAX_BATCH_SIZE", d.max_batch_size)),
         kv_cache_gb=float(os.getenv("KV_CACHE_GB", d.kv_cache_gb)),
         chunk_size=int(os.getenv("CHUNK_SIZE", d.chunk_size)),
+        prefix_caching=os.getenv("PREFIX_CACHING", "0") == "1",
+        kv_policy=os.getenv("KV_POLICY", d.kv_policy),
         device=os.getenv("DEVICE", d.device),
         dtype=os.getenv("DTYPE", d.dtype),
     )
@@ -190,6 +192,8 @@ async def health():
         "device": app.state.engine.engine.cache.device.type,
         "scheduler": app.state.config.scheduler,
         "chunk_size": app.state.config.chunk_size,
+        "prefix_caching": app.state.config.prefix_caching,
+        "kv_policy": app.state.config.kv_policy,
     }
 
 

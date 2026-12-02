@@ -38,6 +38,8 @@ class EngineConfig:
     kv_cache_gb: float = 1.0
     max_prefill_tokens: int = 4096
     chunk_size: int = 0  # chunked prefill: max prompt tokens per step, 0 = off
+    prefix_caching: bool = False  # reuse cached blocks of identical prompt prefixes
+    kv_policy: str = "paged"  # paged | reserve | max_len (baselines, see scheduler.py)
     device: str = "auto"
     dtype: str = "float16"
 
@@ -64,6 +66,13 @@ class Stats:
     prefill_tokens: int = 0
     generated_tokens: int = 0
     prefill_chunks: int = 0
+    # KV memory, sampled once per step while anything is running
+    mem_samples: int = 0
+    running_sum: int = 0
+    running_peak: int = 0
+    blocks_used_sum: int = 0
+    blocks_used_peak: int = 0
+    tokens_held_sum: int = 0  # tokens the running sequences hold (shared ones counted per sequence)
     decode_batch_sizes: Counter = field(default_factory=Counter)
     busy_seconds: float = 0.0
 
@@ -83,6 +92,7 @@ class LLMEngine:
         self.scheduler = scheduler
         self.eos_token_id = eos_token_id
         self.max_model_len = model.cfg.max_position_embeddings
+        scheduler.max_model_len = self.max_model_len
         self.stats = Stats()
 
     @classmethod
@@ -90,12 +100,10 @@ class LLMEngine:
         dtype = getattr(torch, cfg.dtype)
         per_block = PagedKVCache.bytes_per_token(model.cfg, dtype) * cfg.block_size
         num_blocks = max(2, int(cfg.kv_cache_gb * 1024**3 // per_block))
-        cache = PagedKVCache.for_model(model.cfg, num_blocks, cfg.block_size, device, dtype)
+        cache = PagedKVCache.for_model(model.cfg, num_blocks, cfg.block_size, device, dtype, cfg.prefix_caching)
+        kw = {"chunk_size": cfg.chunk_size} if cfg.chunk_size else {}
         scheduler = SCHEDULERS[cfg.scheduler](
-            cache,
-            cfg.max_batch_size,
-            cfg.max_prefill_tokens,
-            **({"chunk_size": cfg.chunk_size} if cfg.chunk_size else {}),
+            cache, cfg.max_batch_size, cfg.max_prefill_tokens, kv_policy=cfg.kv_policy, **kw
         )
         return cls(model, cache, scheduler, eos_token_id)
 
@@ -106,7 +114,8 @@ class LLMEngine:
         if room < 1:
             raise ValueError(f"prompt is longer than the model's {self.max_model_len} token limit")
         seq.params.max_tokens = max(1, min(seq.params.max_tokens, room))
-        if self.cache.blocks_needed(len(seq.prompt_ids) + seq.params.max_tokens) > self.cache.allocator.num_blocks - 1:
+        longest = max(len(seq.prompt_ids) + seq.params.max_tokens, self.scheduler.reserve_tokens(seq))
+        if self.cache.blocks_needed(longest) > self.cache.allocator.num_blocks - 1:
             raise ValueError("request does not fit in the KV cache")
         self.scheduler.add(seq)
 
@@ -126,6 +135,7 @@ class LLMEngine:
             events += self._run([(s, 1) for s in plan.decode], is_prefill=False)
         self.stats.steps += 1
         self.stats.busy_seconds += time.perf_counter() - t0
+        self._sample_memory()
         if plan.decode:
             self.stats.decode_batch_sizes[len(plan.decode)] += 1
         return events
@@ -151,6 +161,8 @@ class LLMEngine:
                 self.stats.prefill_tokens += n
                 self.stats.prefill_chunks += 1
             seq.num_cached += n
+            if self.cache.prefix_caching and seq.num_cached // self.cache.block_size > len(seq.block_hashes):
+                self.cache.register_full_blocks(seq.block_table, seq.block_hashes, seq.all_ids, seq.num_cached)
         if not done:
             return []
         logits = logits[torch.tensor([r for _, _, r in done], device=logits.device)]
@@ -167,6 +179,18 @@ class LLMEngine:
                 self.scheduler.finish(seq, reason)
             events.append(TokenEvent(seq, tok, reason is not None))
         return events
+
+    def _sample_memory(self) -> None:
+        running = self.scheduler.running
+        if not running:
+            return
+        s, used = self.stats, self.cache.allocator.num_used
+        s.mem_samples += 1
+        s.running_sum += len(running)
+        s.running_peak = max(s.running_peak, len(running))
+        s.blocks_used_sum += used
+        s.blocks_used_peak = max(s.blocks_used_peak, used)
+        s.tokens_held_sum += sum(seq.num_cached for seq in running)
 
     def _finish_reason(self, seq: Sequence, tok: int) -> str | None:
         if tok == self.eos_token_id and not seq.params.ignore_eos:
@@ -194,12 +218,27 @@ class LLMEngine:
             "preemptions": sched.num_preemptions,
             "kv_blocks_used": alloc.num_used,
             "kv_blocks_total": alloc.num_blocks - 1,
+            "kv_policy": sched.kv_policy,
+            "prefix_caching": self.cache.prefix_caching,
+            "prompt_tokens": sched.prompt_tokens,
+            "prefix_hit_tokens": sched.prefix_hit_tokens,
+            "prefix_hit_rate": round(sched.prefix_hit_tokens / sched.prompt_tokens, 3) if sched.prompt_tokens else 0.0,
+            "mean_running": round(s.running_sum / m, 2) if (m := s.mem_samples) else 0.0,
+            "peak_running": s.running_peak,
+            "mean_kv_blocks_used": round(s.blocks_used_sum / m, 1) if m else 0.0,
+            "peak_kv_blocks_used": s.blocks_used_peak,
+            # Tokens held per reserved token slot. Below 1: reserved but empty
+            # memory. Above 1: shared prefix blocks serve several sequences.
+            "kv_utilization": round(s.tokens_held_sum / (s.blocks_used_sum * self.cache.block_size), 3)
+            if s.blocks_used_sum
+            else 0.0,
             "busy_seconds": round(s.busy_seconds, 2),
         }
 
     def reset_stats(self) -> None:
         self.stats = Stats()
         self.scheduler.num_preemptions = 0
+        self.scheduler.prompt_tokens = self.scheduler.prefix_hit_tokens = 0
 
 
 class AsyncLLMEngine:
