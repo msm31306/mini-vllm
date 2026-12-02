@@ -83,7 +83,9 @@ def chunked_charts(rows: list[dict], device: str, tag: str) -> None:
     tps = ", ".join(f"{int(r['tokens_per_s'])}" for r in rows)
     ax.set_title("Chunk size is a dial: smoother streams vs first token", pad=22)
     subtitle(ax, f"Throughput (tok/s): {tps}")
-    ax.legend(loc="upper right", fontsize=9)
+    top = max(max(r[m] for r in rows) for m, _ in rows_metrics) / 1000
+    ax.set_ylim(0, top * 1.45)
+    ax.legend(loc="upper left", fontsize=9, ncol=1)
     save(fig, f"chunked_tradeoff_{tag}.png")
 
 
