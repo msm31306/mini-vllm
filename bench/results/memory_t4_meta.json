@@ -1,0 +1,20 @@
+{
+  "machine": "x86_64",
+  "system": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "args": {
+    "policies": [
+      "max_len",
+      "reserve",
+      "paged",
+      "prefix"
+    ],
+    "concurrency": 32,
+    "requests": 96,
+    "max_tokens": 512,
+    "max_batch": 32,
+    "kv_gb": 0.25,
+    "cooldown": 3.0,
+    "out": "memory_t4"
+  },
+  "minutes": 4.0
+}

@@ -1,0 +1,5 @@
+policy,concurrency,kv_gb,requests,output_tokens,wall_s,tokens_per_s,ttft_p50_ms,ttft_p95_ms,latency_p50_s,latency_p95_s,tpot_mean_ms,itl_p95_ms,itl_p99_ms,itl_max_ms,kv_blocks_total,mean_running,peak_running,mean_kv_blocks_used,peak_kv_blocks_used,kv_utilization,prefix_hit_rate,prompt_tokens,prefix_hit_tokens,preemptions,mean_decode_batch
+max_len,32,0.25,96,12832,84.96,151.0,23525,29445,26.63,39.65,31.4,44,93,176,743,4.79,5,613.1,640,0.208,0.0,28494,0,0,4.79
+reserve,32,0.25,96,12622,42.61,296.2,6823,9162,10.26,23.85,39.3,79,94,722,743,11.36,14,579.2,714,0.52,0.0,28494,0,0,11.36
+paged,32,0.25,96,12711,30.95,410.8,1334,1988,5.54,20.07,47.3,84,143,1249,743,17.23,32,467.9,743,0.983,0.0,29138,0,2,17.23
+prefix,32,0.25,96,12676,26.0,487.6,124,935,4.32,18.64,42.3,64,87,149,743,19.0,32,198.7,311,2.546,0.954,28494,27184,0,19.0

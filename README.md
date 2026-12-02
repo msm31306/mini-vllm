@@ -10,17 +10,35 @@ An LLM inference server built from scratch in PyTorch: a Llama model, a paged KV
 
 ## New in v2: chunked prefill, paged vs naive memory, prefix caching
 
-Suggested by readers of my first post. Details and the plain-language version in [docs/MILESTONES.md](docs/MILESTONES.md#v2-ideas-from-linkedin-comments).
+Suggested by readers of my first post. Details and the plain-language version in [docs/MILESTONES.md](docs/MILESTONES.md#v2-ideas-from-linkedin-comments). Numbers below: free Colab NVIDIA T4, 32 concurrent users.
 
-- **Chunked prefill** (`CHUNK_SIZE=256`): a long pasted document is read 256 tokens per step, so everyone else keeps getting words. Worst pause between two words: **4.4 s to 0.6 s**.
-- **Paged vs naive KV memory** (`KV_POLICY`): with the same 0.25 GB, reserving 2,048 tokens per request fits **5** conversations at once and uses 20% of that memory; paged fits **all 32** and uses 98%.
-- **Prefix caching** (`PREFIX_CACHING=1`): a system prompt shared by every request is stored once. 94% of prompt tokens came from the cache, median time to first token **4.4 s to 0.8 s**, throughput **157 to 241 tokens/s**.
+- **Chunked prefill** (`CHUNK_SIZE=256`): a long pasted document is read 256 tokens per step, so everyone else keeps getting words. Pauses between two words: p95 **196 to 97 ms**, worst **797 to 236 ms**.
+- **Paged vs naive KV memory** (`KV_POLICY`): with the same 0.25 GB, reserving 2,048 tokens per request fits **5** conversations at once and uses 21% of that memory; paged fits **all 32** and uses 98%. Throughput 151 to 411 tokens/s.
+- **Prefix caching** (`PREFIX_CACHING=1`): a system prompt shared by every request is stored once. 95% of prompt tokens came from the cache; median time to first token **1.3 s to 124 ms**, throughput **411 to 488 tokens/s**.
 
-![Chunked prefill removes the long freezes](bench/results/chunked_stalls_mps.png)
+![Chunked prefill removes the long freezes](bench/results/chunked_stalls_t4.png)
 
-![KV memory: conversations that fit and memory used](bench/results/memory_mps.png)
+![KV memory: conversations that fit and memory used](bench/results/memory_t4.png)
 
-Numbers above: Apple M3, 32 concurrent users, 48 requests per setting ([chunked CSV](bench/results/chunked_mps.csv), [memory CSV](bench/results/memory_mps.csv)). Chunking is a trade-off, not a free win: on the Mac the typical gap (p95) went from 188 to 388 ms and throughput fell 7%, because more steps carry prompt work and the prompt chunk and the decode tokens still run as two forward passes. See the [chunk size trade-off chart](bench/results/chunked_tradeoff_mps.png).
+| Chunk size | Tokens/s | p50 TTFT | p95 TTFT | p95 pause | p99 pause | Worst pause |
+|---|---:|---:|---:|---:|---:|---:|
+| Off | 404 | 263 ms | 2.1 s | 196 ms | 264 ms | 797 ms |
+| 128 | 348 | 845 ms | 4.9 s | **90 ms** | **108 ms** | **118 ms** |
+| 256 | 381 | 476 ms | 3.2 s | 97 ms | 128 ms | 236 ms |
+| 512 | 395 | 363 ms | 2.6 s | 131 ms | 158 ms | 183 ms |
+
+Chunking is a dial, not a free win. Smaller chunks give smoother streams, but every step now carries some prompt work, so the first token comes later and throughput drops (by 5% at 256). Part of that cost is because here the prompt chunk and the decode tokens still run as two forward passes; vLLM runs them in one. Every 4th request pastes a ~1,200-token document; 192 requests per setting.
+
+| KV memory policy | Conversations at once (peak) | Memory holding real tokens | Tokens/s | p50 TTFT | p95 TTFT |
+|---|---:|---:|---:|---:|---:|
+| Reserve 2,048 tokens each | 5 | 21% | 151 | 23.5 s | 29.4 s |
+| Reserve prompt + max_tokens | 14 | 52% | 296 | 6.8 s | 9.2 s |
+| Paged | 32 | 98% | 411 | 1.3 s | 2.0 s |
+| **Paged + prefix caching** | **32** | **255%** | **488** | **124 ms** | **935 ms** |
+
+Same 0.25 GB of KV cache and same 96 customer-support chats (a shared ~290-token system prompt, replies end at the model's own stop token, up to 512). 32 is every user in the test, so paged would fit more. Over 100% means one stored copy of the system prompt serves many conversations.
+
+[Chunked CSV](bench/results/chunked_t4.csv), [memory CSV](bench/results/memory_t4.csv), [trade-off chart](bench/results/chunked_tradeoff_t4.png). The same runs on the MacBook: [chunked](bench/results/chunked_mps.csv), [memory](bench/results/memory_mps.csv).
 
 ## What is inside
 

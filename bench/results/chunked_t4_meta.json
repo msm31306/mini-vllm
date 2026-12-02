@@ -1,0 +1,21 @@
+{
+  "machine": "x86_64",
+  "system": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "args": {
+    "chunks": [
+      0,
+      128,
+      256,
+      512
+    ],
+    "concurrency": 32,
+    "requests": 96,
+    "rounds": 2,
+    "max_batch": 32,
+    "kv_gb": 1.5,
+    "long_words": 300,
+    "cooldown": 3.0,
+    "out": "chunked_t4"
+  },
+  "minutes": 4.5
+}
