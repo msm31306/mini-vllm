@@ -11,7 +11,13 @@ Three policies, so they can be compared on equal terms:
   KV cache room. This is "continuous batching" (Orca, vLLM).
 
 Each call to schedule() returns a Step: sequences to prefill (process their
-whole prompt) and sequences to decode (generate one more token).
+prompt, or a chunk of it) and sequences to decode (generate one more token).
+
+Chunked prefill (continuous and no-batching only, off unless chunk_size is
+set): a step does at most chunk_size prompt tokens of prefill work. A long
+prompt is split across several steps, and the running sequences keep
+decoding in every one of them instead of freezing until the whole prompt is
+processed (the idea from Sarathi-Serve and vLLM's chunked prefill).
 """
 
 from __future__ import annotations
@@ -26,7 +32,8 @@ from minivllm.sequence import Sequence, Status
 
 @dataclass
 class Step:
-    prefill: list[Sequence] = field(default_factory=list)
+    # (sequence, how many of its uncached tokens to process this step)
+    prefill: list[tuple[Sequence, int]] = field(default_factory=list)
     decode: list[Sequence] = field(default_factory=list)
 
     def __bool__(self) -> bool:
@@ -36,10 +43,13 @@ class Step:
 class Scheduler:
     name = "base"
 
-    def __init__(self, cache: PagedKVCache, max_batch_size: int = 32, max_prefill_tokens: int = 4096):
+    def __init__(
+        self, cache: PagedKVCache, max_batch_size: int = 32, max_prefill_tokens: int = 4096, chunk_size: int = 0
+    ):
         self.cache = cache
         self.max_batch_size = max_batch_size
         self.max_prefill_tokens = max_prefill_tokens
+        self.chunk_size = chunk_size  # 0 = whole prompts in one step
         self.waiting: deque[Sequence] = deque()
         self.running: list[Sequence] = []
         self.num_preemptions = 0
@@ -95,36 +105,62 @@ class Scheduler:
         self.waiting.appendleft(seq)
         self.num_preemptions += 1
 
-    def _admit(self, limit: int, keep_free: int) -> list[Sequence]:
-        """Move waiting sequences to running while rows, prefill budget and cache room allow."""
-        admitted: list[Sequence] = []
-        budget = self.max_prefill_tokens
-        while self.waiting and len(admitted) < limit:
+    def _admit(self, limit: int, keep_free: int, budget: int) -> list[tuple[Sequence, int]]:
+        """Move waiting sequences to running while rows, prefill budget and cache room allow.
+
+        Without chunking a prompt runs whole (the first one even if it is over
+        budget). With chunking, the last admitted prompt may only get a part
+        of the budget and continues in the next steps.
+        """
+        admitted: list[tuple[Sequence, int]] = []
+        while self.waiting and len(admitted) < limit and budget > 0:
             seq = self.waiting[0]
             n = len(seq)
-            need = self.cache.blocks_needed(n + 1)
-            if admitted and n > budget:
+            if self.chunk_size:
+                n = min(n, budget)
+            elif admitted and n > budget:
                 break
-            if not self.cache.can_fit(need + keep_free):
+            # Blocks for the whole prompt (+1 token) are reserved up front, so a
+            # half-prefilled sequence never runs out of room mid-prompt.
+            if not self.cache.can_fit(self.cache.blocks_needed(len(seq) + 1) + keep_free):
                 break
             self.waiting.popleft()
-            self.cache.ensure_capacity(seq.block_table, n)
+            self.cache.ensure_capacity(seq.block_table, len(seq))
             seq.status = Status.RUNNING
             self.running.append(seq)
-            admitted.append(seq)
+            admitted.append((seq, n))
             budget -= n
         return admitted
+
+    def _continue_prefills(self, ready: list[Sequence]) -> tuple[list[tuple[Sequence, int]], list[Sequence], int]:
+        """Split running sequences into half-prefilled ones (next chunk) and decoders.
+
+        Returns (prefill chunks, decode sequences, prefill budget left).
+        """
+        budget = self.chunk_size or self.max_prefill_tokens
+        prefill, decode = [], []
+        for seq in ready:  # oldest first
+            left = len(seq) - seq.num_cached
+            if left == 1:
+                decode.append(seq)
+            elif budget > 0:
+                n = min(left, budget)
+                prefill.append((seq, n))
+                budget -= n
+            # else: no budget left this step, the sequence just waits a step
+        return prefill, decode, budget
 
 
 class ContinuousScheduler(Scheduler):
     name = "continuous"
 
     def schedule(self) -> Step:
-        decode = self._reserve_decode_slots()
+        ready = self._reserve_decode_slots()
+        prefill, decode, budget = self._continue_prefills(ready)
         # Keep one free block per running sequence so they can keep growing
         # without immediately preempting the newcomers.
         free_rows = self.max_batch_size - len(self.running)
-        prefill = self._admit(free_rows, keep_free=len(self.running))
+        prefill += self._admit(free_rows, keep_free=len(self.running), budget=budget)
         return Step(prefill=prefill, decode=decode)
 
 
@@ -140,8 +176,15 @@ class StaticScheduler(Scheduler):
     name = "static"
 
     def __init__(
-        self, cache: PagedKVCache, max_batch_size: int = 32, max_prefill_tokens: int = 4096, max_wait_s: float = 0.05
+        self,
+        cache: PagedKVCache,
+        max_batch_size: int = 32,
+        max_prefill_tokens: int = 4096,
+        chunk_size: int = 0,
+        max_wait_s: float = 0.05,
     ):
+        if chunk_size:
+            raise ValueError("chunked prefill is only implemented for the continuous and none schedulers")
         super().__init__(cache, max_batch_size, max_prefill_tokens)
         self.max_wait_s = max_wait_s
         self._free_since = time.perf_counter()
@@ -157,7 +200,7 @@ class StaticScheduler(Scheduler):
         window_start = max(self._free_since, self.waiting[0].arrival_time)
         if len(self.waiting) < self.max_batch_size and time.perf_counter() - window_start < self.max_wait_s:
             return Step()  # give the batch a moment to fill
-        return Step(prefill=self._admit(self.max_batch_size, keep_free=0))
+        return Step(prefill=self._admit(self.max_batch_size, keep_free=0, budget=self.max_prefill_tokens))
 
     def finish(self, seq: Sequence, reason: str) -> None:
         super().finish(seq, reason)
@@ -168,8 +211,10 @@ class StaticScheduler(Scheduler):
 class NoBatchingScheduler(ContinuousScheduler):
     name = "none"
 
-    def __init__(self, cache: PagedKVCache, max_batch_size: int = 1, max_prefill_tokens: int = 4096):
-        super().__init__(cache, max_batch_size=1, max_prefill_tokens=max_prefill_tokens)
+    def __init__(
+        self, cache: PagedKVCache, max_batch_size: int = 1, max_prefill_tokens: int = 4096, chunk_size: int = 0
+    ):
+        super().__init__(cache, max_batch_size=1, max_prefill_tokens=max_prefill_tokens, chunk_size=chunk_size)
 
 
 SCHEDULERS = {s.name: s for s in (ContinuousScheduler, StaticScheduler, NoBatchingScheduler)}

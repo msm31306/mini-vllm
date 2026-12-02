@@ -14,7 +14,7 @@ import asyncio
 import json
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -49,6 +49,8 @@ class Result:
     ttft: float
     latency: float
     tokens: int
+    gaps: list[float] = field(default_factory=list)  # seconds between consecutive tokens
+    prompt_words: int = 0
 
 
 def make_workload(n: int, min_tokens: int, max_tokens: int, seed: int = 0) -> list[Job]:
@@ -62,10 +64,48 @@ def make_workload(n: int, min_tokens: int, max_tokens: int, seed: int = 0) -> li
     return jobs
 
 
+# Sentences to build long "pasted document" prompts from. Any text works: the
+# benchmark ignores EOS and only cares how many tokens the prompt has.
+DOC = [
+    "The committee met on Tuesday to review the quarterly report.",
+    "Sales grew in the north but fell in the south.",
+    "Shipping costs rose because fuel prices went up again.",
+    "The team proposed moving one warehouse closer to the port.",
+    "Customer complaints dropped after the new support hours started.",
+    "Two suppliers were late with their deliveries.",
+    "The board asked for a clearer plan for the next twelve months.",
+    "Engineers finished the new billing system early.",
+    "Training for the new staff will start next month.",
+    "The budget for marketing stays the same as last year.",
+]
+
+
+def make_mixed_workload(
+    n: int, long_every: int = 4, long_words: tuple[int, int] = (800, 1100), seed: int = 0, min_tokens=32, max_tokens=160
+) -> list[Job]:
+    """Chat-like mix: most prompts are short questions, every long_every-th one
+    pastes a long document (about 1000-1450 TinyLlama tokens) to summarize."""
+    rng = random.Random(seed)
+    jobs = []
+    for i in range(n):
+        topic = rng.choice(TOPICS)
+        if i % long_every == long_every - 1:
+            words: list[str] = []
+            target = rng.randint(*long_words)
+            while len(words) < target:
+                words += rng.choice(DOC).split()
+            prompt = "Summarize this report in a few sentences:\n\n" + " ".join(words[:target])
+        else:
+            extra = " Give examples." * rng.randint(0, 20)  # short prompts of different lengths too
+            prompt = f"Write a detailed, friendly explanation of {topic} for a curious student.{extra}"
+        jobs.append(Job(prompt, rng.randint(min_tokens, max_tokens)))
+    return jobs
+
+
 async def send(client: httpx.AsyncClient, url: str, job: Job) -> Result:
     body = {"prompt": job.prompt, "max_tokens": job.max_tokens, "temperature": 0.0, "ignore_eos": True, "stream": True}
     t0 = time.perf_counter()
-    ttft, tokens = None, 0
+    ttft, tokens, gaps, last = None, 0, [], None
     async with client.stream("POST", f"{url}/v1/completions", json=body) as r:
         r.raise_for_status()
         async for line in r.aiter_lines():
@@ -74,9 +114,13 @@ async def send(client: httpx.AsyncClient, url: str, job: Job) -> Result:
             chunk = json.loads(line[6:])
             if "error" in chunk:
                 raise RuntimeError(chunk["error"]["message"])
+            now = time.perf_counter()
             tokens += 1
-            ttft = ttft or time.perf_counter() - t0
-    return Result(ttft=ttft or 0.0, latency=time.perf_counter() - t0, tokens=tokens)
+            ttft = ttft or now - t0
+            if last is not None:
+                gaps.append(now - last)
+            last = now
+    return Result(ttft or 0.0, time.perf_counter() - t0, tokens, gaps, len(job.prompt.split()))
 
 
 async def run_level(url: str, concurrency: int, jobs: list[Job]) -> tuple[list[Result], float]:
@@ -121,6 +165,10 @@ def summarize(results: list[Result], wall: float) -> dict:
         "latency_p50_s": round(percentile(lat, 50), 2),
         "latency_p95_s": round(percentile(lat, 95), 2),
         "tpot_mean_ms": round(sum(tpot) / len(tpot), 1) if tpot else 0.0,
+        # Every gap between two tokens of the same reply: the tail is the "freeze" users notice.
+        "itl_p95_ms": round(percentile(gaps, 95)) if (gaps := [g * 1000 for r in results for g in r.gaps]) else 0,
+        "itl_p99_ms": round(percentile(gaps, 99)) if gaps else 0,
+        "itl_max_ms": round(max(gaps)) if gaps else 0,
     }
 
 

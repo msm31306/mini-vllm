@@ -1,7 +1,8 @@
 """The engine: runs scheduler steps on the model and hands tokens to callers.
 
 LLMEngine.step() is synchronous and does one iteration:
-    scheduler.schedule() -> prefill new sequences -> decode running ones -> sample -> finish
+    scheduler.schedule() -> prefill new sequences (or one chunk of their prompt)
+    -> decode running ones -> sample -> finish
 
 AsyncLLMEngine runs that loop on a background thread and gives each request
 an async iterator of tokens, so a web server can stream them while the GPU
@@ -36,6 +37,7 @@ class EngineConfig:
     block_size: int = 16
     kv_cache_gb: float = 1.0
     max_prefill_tokens: int = 4096
+    chunk_size: int = 0  # chunked prefill: max prompt tokens per step, 0 = off
     device: str = "auto"
     dtype: str = "float16"
 
@@ -61,8 +63,17 @@ class Stats:
     steps: int = 0
     prefill_tokens: int = 0
     generated_tokens: int = 0
+    prefill_chunks: int = 0
     decode_batch_sizes: Counter = field(default_factory=Counter)
     busy_seconds: float = 0.0
+
+
+# Prompt tokens are packed into rows of at most this many tokens. A batch is a
+# padded [rows, width] tensor, so one 1500-token prompt next to three 20-token
+# ones would otherwise pad everything to 1500. A row may continue the row above
+# it: each layer writes every row's K/V to the cache before any row reads, so
+# later rows see the earlier ones' tokens.
+PREFILL_ROW_WIDTH = 128
 
 
 class LLMEngine:
@@ -80,7 +91,12 @@ class LLMEngine:
         per_block = PagedKVCache.bytes_per_token(model.cfg, dtype) * cfg.block_size
         num_blocks = max(2, int(cfg.kv_cache_gb * 1024**3 // per_block))
         cache = PagedKVCache.for_model(model.cfg, num_blocks, cfg.block_size, device, dtype)
-        scheduler = SCHEDULERS[cfg.scheduler](cache, cfg.max_batch_size, cfg.max_prefill_tokens)
+        scheduler = SCHEDULERS[cfg.scheduler](
+            cache,
+            cfg.max_batch_size,
+            cfg.max_prefill_tokens,
+            **({"chunk_size": cfg.chunk_size} if cfg.chunk_size else {}),
+        )
         return cls(model, cache, scheduler, eos_token_id)
 
     def add(self, seq: Sequence) -> None:
@@ -107,25 +123,42 @@ class LLMEngine:
         if plan.prefill:
             events += self._run(plan.prefill, is_prefill=True)
         if plan.decode:
-            events += self._run(plan.decode, is_prefill=False)
+            events += self._run([(s, 1) for s in plan.decode], is_prefill=False)
         self.stats.steps += 1
         self.stats.busy_seconds += time.perf_counter() - t0
         if plan.decode:
             self.stats.decode_batch_sizes[len(plan.decode)] += 1
         return events
 
-    def _run(self, seqs: list[Sequence], is_prefill: bool) -> list[TokenEvent]:
-        new_tokens = [s.tokens_to_compute() for s in seqs]
-        layout = self.cache.build_layout(new_tokens, [s.num_cached for s in seqs], [s.block_table for s in seqs])
+    def _run(self, work: list[tuple[Sequence, int]], is_prefill: bool) -> list[TokenEvent]:
+        """Process n uncached tokens of each sequence; sample for those that reach their end."""
+        rows, starts, tables, last_row = [], [], [], []
+        width = min(PREFILL_ROW_WIDTH, max(n for _, n in work))
+        for seq, n in work:
+            toks = seq.all_ids[seq.num_cached : seq.num_cached + n]
+            for i in range(0, n, width):
+                rows.append(toks[i : i + width])
+                starts.append(seq.num_cached + i)
+                tables.append(seq.block_table)
+            last_row.append(len(rows) - 1)
+        layout = self.cache.build_layout(rows, starts, tables)
         logits = self.model(self.cache, layout)
-        next_ids = sample(logits, [s.params.temperature for s in seqs], [s.params.top_p for s in seqs])
+
+        # A sequence whose chunk stops before the end of its prompt has nothing to sample yet.
+        done = [(seq, n, r) for (seq, n), r in zip(work, last_row) if seq.num_cached + n == len(seq)]
+        for seq, n in work:
+            if is_prefill:
+                self.stats.prefill_tokens += n
+                self.stats.prefill_chunks += 1
+            seq.num_cached += n
+        if not done:
+            return []
+        logits = logits[torch.tensor([r for _, _, r in done], device=logits.device)]
+        next_ids = sample(logits, [s.params.temperature for s, _, _ in done], [s.params.top_p for s, _, _ in done])
         now = time.perf_counter()
 
         events = []
-        for seq, toks, tok in zip(seqs, new_tokens, next_ids):
-            if is_prefill:
-                self.stats.prefill_tokens += len(toks)
-            seq.num_cached += len(toks)
+        for (seq, _, _), tok in zip(done, next_ids):
             seq.output_ids.append(tok)
             seq.first_token_time = seq.first_token_time or now
             self.stats.generated_tokens += 1
@@ -148,11 +181,13 @@ class LLMEngine:
         mean_batch = sum(b * n for b, n in s.decode_batch_sizes.items()) / total if total else 0.0
         return {
             "scheduler": sched.name,
+            "chunk_size": sched.chunk_size,
             "max_batch_size": sched.max_batch_size,
             "running": len(sched.running),
             "waiting": len(sched.waiting),
             "steps": s.steps,
             "prefill_tokens": s.prefill_tokens,
+            "prefill_chunks": s.prefill_chunks,
             "generated_tokens": s.generated_tokens,
             "mean_decode_batch": round(mean_batch, 2),
             "decode_batch_sizes": dict(sorted(s.decode_batch_sizes.items())),

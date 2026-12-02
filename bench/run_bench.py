@@ -31,9 +31,17 @@ RESULTS = ROOT / "bench" / "results"
 MODES = ["none", "static", "continuous"]
 
 
-def start_server(mode: str, port: int, max_batch: int, kv_gb: float) -> subprocess.Popen:
-    env = {**os.environ, "SCHEDULER": mode, "MAX_BATCH_SIZE": str(max_batch), "KV_CACHE_GB": str(kv_gb)}
-    log = open(RESULTS / f"server_{mode}.log", "w")  # noqa: SIM115 (lives as long as the server)
+def start_server(
+    mode: str, port: int, max_batch: int, kv_gb: float, extra_env: dict | None = None, log_name: str | None = None
+) -> subprocess.Popen:
+    env = {
+        **os.environ,
+        "SCHEDULER": mode,
+        "MAX_BATCH_SIZE": str(max_batch),
+        "KV_CACHE_GB": str(kv_gb),
+        **(extra_env or {}),
+    }
+    log = open(RESULTS / (log_name or f"server_{mode}.log"), "w")  # noqa: SIM115 (lives as long as the server)
     return subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "server.app:app", "--port", str(port), "--no-access-log"],
         cwd=ROOT,

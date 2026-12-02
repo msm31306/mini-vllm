@@ -33,6 +33,7 @@ def config_from_env() -> EngineConfig:
         scheduler=os.getenv("SCHEDULER", d.scheduler),
         max_batch_size=int(os.getenv("MAX_BATCH_SIZE", d.max_batch_size)),
         kv_cache_gb=float(os.getenv("KV_CACHE_GB", d.kv_cache_gb)),
+        chunk_size=int(os.getenv("CHUNK_SIZE", d.chunk_size)),
         device=os.getenv("DEVICE", d.device),
         dtype=os.getenv("DTYPE", d.dtype),
     )
@@ -188,6 +189,7 @@ async def health():
         "model": app.state.config.model,
         "device": app.state.engine.engine.cache.device.type,
         "scheduler": app.state.config.scheduler,
+        "chunk_size": app.state.config.chunk_size,
     }
 
 

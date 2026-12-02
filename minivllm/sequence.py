@@ -46,5 +46,5 @@ class Sequence:
         return len(self.prompt_ids) + len(self.output_ids)
 
     def tokens_to_compute(self) -> list[int]:
-        """Tokens not yet in the KV cache: the whole prompt on prefill, one token on decode."""
+        """Tokens not yet in the KV cache: the prompt (or what is left of it) on prefill, one token on decode."""
         return self.all_ids[self.num_cached :]
