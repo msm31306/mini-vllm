@@ -36,7 +36,7 @@ In this code a token's address in the pool is `block_id * 16 + offset`. Before e
 
 Real vLLM does the reading inside a custom GPU kernel. Here it is a PyTorch gather (`index_select`), which copies each sequence's K/V into one dense tensor every step. Profiling showed this copy was the biggest cost at large batches: written as `k[token_slots]` it took 22 ms per step at batch 32; `index_select` on a flat index does the same in 4 ms.
 
-How much this matters, measured (0.25 GB of cache, 32 chat users on a Colab T4): reserving 2,048 tokens per request lets only 5 conversations run at once and only 21% of the reserved memory ever holds a token. Paged, all 32 run and 98% of the memory is used. Run `python -m bench.run_memory` to repeat it.
+How much this matters, measured (0.25 GB of cache, 32 chat users on a Colab T4): reserving 2,048 tokens per request lets only 5 conversations run at once and on average only 21% of the reserved memory holds a token. Paged, all 32 run and 98% of the memory is used. Run `python -m bench.run_memory` to repeat it.
 
 ## Prefix caching: store the shared start once
 
@@ -46,7 +46,7 @@ Chat apps usually send the same instructions (the system prompt) in front of eve
 - When a new request arrives, the scheduler walks its prompt block by block and looks each fingerprint up. Every hit is a block it can reuse: no compute, no new memory.
 - Blocks are reference-counted. When nobody uses a block any more, it keeps its contents and stays findable until the memory is needed for something else (least recently used goes first).
 
-With a ~290-token system prompt shared by 32 users, 95% of prompt tokens were found in the cache and the median wait for the first word dropped from 1.3 s to 124 ms on a T4.
+With a ~290-token system prompt shared by 32 users, 95% of prompt tokens were found in the cache and the median wait for the first word dropped from 1.3 s to 124 ms on a T4. That is a best case, since the shared system prompt is about 92% of every prompt there.
 
 ## Chunked prefill: don't freeze everyone for one long prompt
 
@@ -145,7 +145,7 @@ One laptop, fanless, so heat can slow later runs (mitigated by interleaving mode
 At batch 32 a decode step took 74 ms, but the matrix multiplications alone took about 37 ms. Timing the pieces of one layer showed that reading K/V out of the paged pool with fancy indexing (`k[token_slots]`) cost 22 ms per step. `index_select` on a flattened index does the same gather in 4 ms on Apple's GPU. Step time dropped to 54 ms and batch-32 throughput went from 435 to 592 tokens/s. Lesson: measure each part before optimizing, and the same operation can have very different speed depending on how you express it.
 
 **16. What is chunked prefill and what does it cost?**
-A per-step budget of prompt tokens, so a long prompt is processed over several steps while running sequences keep decoding. It cuts the worst pauses (here 797 ms to 236 ms on a T4) and lets short prompts start sooner. The cost: more steps carry prompt work, so the typical gap between tokens and a long prompt's own first token get a bit slower, and throughput can drop a little unless prefill and decode share one forward pass. The chunk size is the dial.
+A per-step budget of prompt tokens, so a long prompt is processed over several steps while running sequences keep decoding. It cuts the pauses between tokens (on a T4 with chunks of 256: p95 196 to 97 ms, worst 797 to 236 ms). The cost: more steps carry prompt work, so the first token arrives later (median 263 to 476 ms) and throughput drops a little (5%) unless prefill and decode share one forward pass. Smaller chunks mean smoother streams and a later first token; the chunk size is the dial.
 
 **17. How does prefix caching work, and why is it safe?**
 Each full block is identified by a hash of its tokens and of everything before it, so equal hashes mean equal keys and values. A new request reuses every leading block whose hash is already cached and increments its reference count. Only full blocks are shared and nobody writes into a full block again, so no copy-on-write is needed. At least one prompt token is always computed so there are logits to sample from.

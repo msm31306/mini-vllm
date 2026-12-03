@@ -89,7 +89,7 @@ How it works:
 
 **Proof it is right:** the tests check that chunk sizes 1, 3, 16, 64 and 1000 produce exactly the same tokens as running each request alone, that a running sequence gets a token in every step while a long prompt is being read, and that preemption in the middle still gives correct output.
 
-**What the benchmark showed** (32 users, every 4th one pastes a ~1,200-token document, Colab T4): with chunks of 256 the worst freeze between two words went from 797 ms to 236 ms and the p95 pause from 196 ms to 97 ms. It is a trade-off, not a free win. The first word now arrives later (median 263 ms to 476 ms) and throughput dropped 5%, because more steps carry some prompt work. On the slower Mac the typical gap even got longer, while the worst freeze still fell from 4.4 s to 0.6 s. Chunk size is the dial between the two. vLLM also fuses the chunk and the decode tokens into one forward pass, which hides most of that cost; here they are still two passes.
+**What the benchmark showed** (32 users, every 4th one pastes a ~1,200-token document, Colab T4): with chunks of 256 the worst freeze between two words went from 797 ms to 236 ms and the p95 pause from 196 ms to 97 ms. It is a trade-off, not a free win. The first word now arrives later (median 263 ms to 476 ms) and throughput dropped 5%, because more steps carry some prompt work. On the slower Mac the typical gap even got longer, while the worst freeze still fell from 4.4 s to 0.6 s. Chunk size is the dial between the two. vLLM also fuses the chunk and the decode tokens into one forward pass, which reduces that cost; here they are still two passes.
 
 ## 8. Paged vs naive KV memory, and prefix caching
 
@@ -103,7 +103,7 @@ To measure it, `KV_POLICY` switches between three ways of using the same memory:
 - `reserve`: reserve the prompt plus the `max_tokens` the request asked for.
 - `paged`: 16-token blocks handed out as the reply grows (what this project always did).
 
-With 0.25 GB of cache and 32 users on a Colab T4, at most 5 conversations fit at once with `max_len`, 14 with `reserve` and all 32 with `paged`. Only 21% of the reserved memory held real tokens with `max_len`, 52% with `reserve` and 98% with `paged`. Throughput went from 151 to 296 to 411 tokens/s.
+With 0.25 GB of cache and 32 users on a Colab T4, at most 5 conversations fit at once with `max_len`, 14 with `reserve` and all 32 with `paged`. On average only 21% of the reserved memory held real tokens with `max_len`, 52% with `reserve` and 98% with `paged`. Throughput went from 151 to 296 to 411 tokens/s.
 
 **Plain version, part 2: prefix caching.** Most chat apps send the same long instructions (a "system prompt") before every user question. Without prefix caching the server reads and stores those instructions again for every request. With it, the server notices that the start of a new prompt is identical to one it already has in memory and reuses those blocks.
 
@@ -114,6 +114,6 @@ How it works:
 - A block nobody uses keeps its contents and stays findable. When memory runs out, the least recently used one is recycled (LRU).
 - Only full blocks are shared and a sequence only writes into its own last block, so a shared block is never written again. At least one token of every prompt is always computed, because the model needs the last token's output to start the reply.
 
-**Proof it is right:** with prefix caching on, every test produces exactly the same tokens as with it off, including with chunked prefill, with preemption and with a cache so small that old blocks get recycled.
+**Proof it is right:** with prefix caching on, every test (fp32 on the CPU) produces exactly the same tokens as with it off, including with chunked prefill, with preemption and with a cache so small that old blocks get recycled.
 
-**What the benchmark showed** (same 32 users, every request starts with the same ~290-token system prompt): 95% of prompt tokens came from the cache, the median wait for the first word went from 1.3 s to 124 ms and throughput went from 411 to 488 tokens/s on the T4. Memory use goes over 100% because one stored copy of the system prompt serves many conversations.
+**What the benchmark showed** (same 32 users, every request starts with the same ~290-token system prompt): 95% of prompt tokens came from the cache, the median wait for the first word went from 1.3 s to 124 ms and throughput went from 411 to 488 tokens/s on the T4. That is a best case: the shared system prompt is about 92% of every prompt in this test. Memory use goes over 100% because one stored copy of the system prompt serves many conversations.

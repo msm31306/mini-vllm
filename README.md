@@ -13,8 +13,8 @@ An LLM inference server built from scratch in PyTorch: a Llama model, a paged KV
 Suggested by readers of my first post. Details and the plain-language version in [docs/MILESTONES.md](docs/MILESTONES.md#v2-ideas-from-linkedin-comments). Numbers below: free Colab NVIDIA T4, 32 concurrent users.
 
 - **Chunked prefill** (`CHUNK_SIZE=256`): a long pasted document is read 256 tokens per step, so everyone else keeps getting words. Pauses between two words: p95 **196 to 97 ms**, worst **797 to 236 ms**.
-- **Paged vs naive KV memory** (`KV_POLICY`): with the same 0.25 GB, reserving 2,048 tokens per request fits **5** conversations at once and uses 21% of that memory; paged fits **all 32** and uses 98%. Throughput 151 to 411 tokens/s.
-- **Prefix caching** (`PREFIX_CACHING=1`): a system prompt shared by every request is stored once. 95% of prompt tokens came from the cache; median time to first token **1.3 s to 124 ms**, throughput **411 to 488 tokens/s**.
+- **Paged vs naive KV memory** (`KV_POLICY`): with the same 0.25 GB, reserving 2,048 tokens per request fits **5** conversations at once and on average only 21% of that memory holds real tokens; paged fits **all 32** and uses 98%. Throughput 151 to 411 tokens/s.
+- **Prefix caching** (`PREFIX_CACHING=1`): a system prompt shared by every request is stored once. In this test about 92% of every prompt is that shared system prompt, so it is a best case: 95% of prompt tokens came from the cache, median time to first token **1.3 s to 124 ms**, throughput **411 to 488 tokens/s**.
 
 ![Chunked prefill removes the long freezes](bench/results/chunked_stalls_t4.png)
 
@@ -29,14 +29,14 @@ Suggested by readers of my first post. Details and the plain-language version in
 
 Chunking is a dial, not a free win. Smaller chunks give smoother streams, but every step now carries some prompt work, so the first token comes later and throughput drops (by 5% at 256). Part of that cost is because here the prompt chunk and the decode tokens still run as two forward passes; vLLM runs them in one. Every 4th request pastes a ~1,200-token document; 192 requests per setting.
 
-| KV memory policy | Conversations at once (peak) | Memory holding real tokens | Tokens/s | p50 TTFT | p95 TTFT |
+| KV memory policy | Conversations at once (peak) | Memory holding real tokens (average) | Tokens/s | p50 TTFT | p95 TTFT |
 |---|---:|---:|---:|---:|---:|
 | Reserve 2,048 tokens each | 5 | 21% | 151 | 23.5 s | 29.4 s |
 | Reserve prompt + max_tokens | 14 | 52% | 296 | 6.8 s | 9.2 s |
 | Paged | 32 | 98% | 411 | 1.3 s | 2.0 s |
 | **Paged + prefix caching** | **32** | **255%** | **488** | **124 ms** | **935 ms** |
 
-Same 0.25 GB of KV cache and same 96 customer-support chats (a shared ~290-token system prompt, replies end at the model's own stop token, up to 512). 32 is every user in the test, so paged would fit more. Over 100% means one stored copy of the system prompt serves many conversations.
+Same 0.25 GB of KV cache and same 96 customer-support chats (a shared ~290-token system prompt, replies end at the model's own stop token, up to 512). 32 is every user in the test, so paged would fit more. Over 100% means one stored copy of the system prompt serves many conversations. The system prompt is about 92% of every prompt here, so the prefix caching row is a best case.
 
 [Chunked CSV](bench/results/chunked_t4.csv), [memory CSV](bench/results/memory_t4.csv), [trade-off chart](bench/results/chunked_tradeoff_t4.png). The same runs on the MacBook: [chunked](bench/results/chunked_mps.csv), [memory](bench/results/memory_mps.csv).
 
@@ -139,7 +139,7 @@ Tests (44, about 3 seconds, no download needed):
 python -m pytest -q
 ```
 
-They check that the model matches Hugging Face for prefill, step-by-step decode, padded batches and scattered cache blocks; that all three schedulers produce exactly the same tokens as running each request alone; that continuous batching lets a request join a running batch and static does not; that preemption on a full cache still gives correct output; that finished and aborted requests free all their memory; and that chunked prefill (any chunk size) and prefix caching (shared, recycled and preempted blocks) never change a single output token.
+They check that the model matches Hugging Face for prefill, step-by-step decode, padded batches and scattered cache blocks; that all three schedulers produce exactly the same tokens as running each request alone; that continuous batching lets a request join a running batch and static does not; that preemption on a full cache still gives correct output; that finished and aborted requests free all their memory; and that with chunked prefill (any chunk size) and prefix caching (shared, recycled and preempted blocks) the tests produce exactly the same tokens. The tests run in fp32 on the CPU; in fp16 on a GPU, different batch shapes can round slightly differently, so long greedy replies can occasionally differ.
 
 Benchmarks (about 12 minutes; the laptop rests between runs):
 
