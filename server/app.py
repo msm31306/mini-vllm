@@ -38,6 +38,7 @@ def config_from_env() -> EngineConfig:
         kv_policy=os.getenv("KV_POLICY", d.kv_policy),
         device=os.getenv("DEVICE", d.device),
         dtype=os.getenv("DTYPE", d.dtype),
+        max_model_len=int(os.getenv("MAX_MODEL_LEN", d.max_model_len)),
     )
 
 

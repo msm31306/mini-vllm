@@ -1,0 +1,6 @@
+{"prompt": "What does functools.lru_cache do in Python?", "match": true, "first_diff": null, "nan_or_inf": false}
+{"prompt": "Explain the difference between a list and a tuple.", "match": true, "first_diff": null, "nan_or_inf": false}
+{"prompt": "Write a Python function that reverses a string.", "match": true, "first_diff": null, "nan_or_inf": false}
+{"prompt": "What is the global interpreter lock?", "match": true, "first_diff": null, "nan_or_inf": false}
+{"prompt": "How do I read a file line by line in Python?", "match": true, "first_diff": null, "nan_or_inf": false}
+{"model": "Qwen/Qwen2.5-0.5B-Instruct", "dtype": "float32", "device": "mps", "tokens": 64, "all_match": true, "any_nan": false}

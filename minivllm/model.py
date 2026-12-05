@@ -1,7 +1,7 @@
 """A Llama-architecture transformer written from scratch in plain PyTorch.
 
-Works with any Llama-style checkpoint on the Hugging Face Hub (TinyLlama,
-Llama 2/3, ...). Only the weights are borrowed from Hugging Face; the forward
+Works with Llama-style checkpoints on the Hugging Face Hub (TinyLlama,
+Llama 2/3, ...) and Qwen2/Qwen2.5, which only adds a bias to q/k/v. Only the weights are borrowed from Hugging Face; the forward
 pass, rotary embeddings, grouped-query attention and the KV cache are ours.
 
 The forward pass reads and writes a paged KV cache (see kv_cache.py), so the
@@ -34,6 +34,7 @@ class LlamaConfig:
     rope_theta: float = 10000.0
     max_position_embeddings: int = 2048
     tie_word_embeddings: bool = False
+    attention_bias: bool = False  # bias on q/k/v (Qwen2 has it, Llama does not)
 
     @property
     def head_dim(self) -> int:
@@ -46,6 +47,14 @@ class LlamaConfig:
             d["rope_theta"] = d["rope_parameters"]["rope_theta"]
         if (d.get("rope_scaling") or {}).get("rope_type", "default") != "default":
             raise ValueError("rope scaling is not implemented")
+        if d.get("model_type") == "qwen2":
+            # Qwen2 = Llama + a bias on the q/k/v projections. Its config.json has
+            # no attention_bias key, so the model type is the only signal.
+            d["attention_bias"] = True
+            if d.get("use_sliding_window"):
+                raise ValueError("sliding window attention is not implemented")
+        if d.get("mlp_bias"):
+            raise ValueError("MLP bias is not implemented")
         names = cls.__dataclass_fields__.keys()
         return cls(**{k: d[k] for k in names if k in d})
 
@@ -84,9 +93,10 @@ class Attention(nn.Module):
         self.n_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
         self.group = self.n_heads // self.n_kv_heads
-        self.q_proj = nn.Linear(cfg.hidden_size, self.n_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(cfg.hidden_size, self.n_kv_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(cfg.hidden_size, self.n_kv_heads * self.head_dim, bias=False)
+        bias = cfg.attention_bias
+        self.q_proj = nn.Linear(cfg.hidden_size, self.n_heads * self.head_dim, bias=bias)
+        self.k_proj = nn.Linear(cfg.hidden_size, self.n_kv_heads * self.head_dim, bias=bias)
+        self.v_proj = nn.Linear(cfg.hidden_size, self.n_kv_heads * self.head_dim, bias=bias)
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, cfg.hidden_size, bias=False)
 
     def forward(self, x, cos, sin, cache: PagedKVCache, layout: BatchLayout):
@@ -184,7 +194,11 @@ def load_model(path: str | Path, device: str, dtype: torch.dtype) -> LlamaModel:
     state = {k.removeprefix("model."): v.to(dtype) for k, v in state.items() if "rotary_emb" not in k}
     if cfg.tie_word_embeddings:
         state.setdefault("lm_head.weight", state["embed_tokens.weight"])
-    model.load_state_dict(state, strict=False, assign=True)
+    result = model.load_state_dict(state, strict=False, assign=True)
+    # A weight we don't know where to put means the architecture is wrong
+    # (e.g. q/k/v biases of a model type we didn't detect). Never drop it silently.
+    if result.unexpected_keys:
+        raise ValueError(f"checkpoint has weights this model does not use: {result.unexpected_keys[:5]}")
     # Buffers created on the meta device hold no data: rebuild them.
     model.rope_cos, model.rope_sin = rope_tables(cfg)
     missing = [n for n, p in model.named_parameters() if p.is_meta]

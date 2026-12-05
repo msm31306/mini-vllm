@@ -12,11 +12,12 @@ keeps working on everyone else.
 from __future__ import annotations
 
 import asyncio
+import json
 import queue
 import threading
 import time
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,6 +43,7 @@ class EngineConfig:
     kv_policy: str = "paged"  # paged | reserve | max_len (baselines, see scheduler.py)
     device: str = "auto"
     dtype: str = "float16"
+    max_model_len: int = 0  # longest prompt + reply in tokens, 0 = the model's own limit
 
     def resolved_device(self) -> str:
         if self.device != "auto":
@@ -86,17 +88,34 @@ PREFILL_ROW_WIDTH = 128
 
 
 class LLMEngine:
-    def __init__(self, model: LlamaModel, cache: PagedKVCache, scheduler: Scheduler, eos_token_id: int | None):
+    def __init__(self, model: LlamaModel, cache: PagedKVCache, scheduler: Scheduler,
+                 eos_token_id: int | Iterable[int] | None, max_model_len: int = 0):
         self.model = model
         self.cache = cache
         self.scheduler = scheduler
         self.eos_token_id = eos_token_id
-        self.max_model_len = model.cfg.max_position_embeddings
+        limit = model.cfg.max_position_embeddings
+        self.max_model_len = min(max_model_len, limit) if max_model_len > 0 else limit
         scheduler.max_model_len = self.max_model_len
         self.stats = Stats()
 
+    @property
+    def eos_token_id(self) -> frozenset[int]:
+        """Every token id that ends a reply (chat models often have more than one)."""
+        return self._stop_ids
+
+    @eos_token_id.setter
+    def eos_token_id(self, value: int | Iterable[int] | None) -> None:
+        if value is None:
+            self._stop_ids = frozenset()
+        elif isinstance(value, int):
+            self._stop_ids = frozenset([value])
+        else:
+            self._stop_ids = frozenset(value)
+
     @classmethod
-    def build(cls, model: LlamaModel, cfg: EngineConfig, device: str, eos_token_id: int | None) -> LLMEngine:
+    def build(cls, model: LlamaModel, cfg: EngineConfig, device: str,
+              eos_token_id: int | Iterable[int] | None) -> LLMEngine:
         dtype = getattr(torch, cfg.dtype)
         per_block = PagedKVCache.bytes_per_token(model.cfg, dtype) * cfg.block_size
         num_blocks = max(2, int(cfg.kv_cache_gb * 1024**3 // per_block))
@@ -105,7 +124,7 @@ class LLMEngine:
         scheduler = SCHEDULERS[cfg.scheduler](
             cache, cfg.max_batch_size, cfg.max_prefill_tokens, kv_policy=cfg.kv_policy, **kw
         )
-        return cls(model, cache, scheduler, eos_token_id)
+        return cls(model, cache, scheduler, eos_token_id, cfg.max_model_len)
 
     def add(self, seq: Sequence) -> None:
         if not seq.prompt_ids:
@@ -193,7 +212,7 @@ class LLMEngine:
         s.tokens_held_sum += sum(seq.num_cached for seq in running)
 
     def _finish_reason(self, seq: Sequence, tok: int) -> str | None:
-        if tok == self.eos_token_id and not seq.params.ignore_eos:
+        if tok in self._stop_ids and not seq.params.ignore_eos:
             return "stop"
         if len(seq.output_ids) >= seq.params.max_tokens or len(seq) >= self.max_model_len:
             return "length"
@@ -322,7 +341,7 @@ def resolve_model_path(name: str) -> Path:
         return Path(name)
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(name, allow_patterns=["*.json", "*.safetensors", "tokenizer.model"]))
+    return Path(snapshot_download(name, allow_patterns=["*.json", "*.safetensors", "tokenizer.model", "merges.txt"]))
 
 
 def load_engine(cfg: EngineConfig):
@@ -333,4 +352,18 @@ def load_engine(cfg: EngineConfig):
     device = cfg.resolved_device()
     model = load_model(path, device, getattr(torch, cfg.dtype))
     tokenizer = AutoTokenizer.from_pretrained(path)
-    return LLMEngine.build(model, cfg, device, tokenizer.eos_token_id), tokenizer
+    return LLMEngine.build(model, cfg, device, stop_token_ids(path, tokenizer)), tokenizer
+
+
+def stop_token_ids(path: Path, tokenizer) -> set[int]:
+    """The tokenizer's EOS plus any listed in generation_config.json.
+
+    Qwen2.5-Instruct ends a chat turn with <|im_end|> but its generation config
+    also stops on <|endoftext|>; checking only one of them lets replies run on.
+    """
+    ids = {tokenizer.eos_token_id} if tokenizer.eos_token_id is not None else set()
+    gen = path / "generation_config.json"
+    if gen.exists():
+        eos = json.loads(gen.read_text()).get("eos_token_id")
+        ids.update(eos if isinstance(eos, list) else [eos] if eos is not None else [])
+    return ids
